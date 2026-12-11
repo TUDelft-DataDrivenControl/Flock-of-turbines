@@ -1,0 +1,42 @@
+###
+# PyWake configuration for the dynamic (phase-resolved) helix wake model.
+# The dynamic helix deficit (off.pywake_helix.HelixDynamicDeficit) is used as a
+# regular PyWake wake-deficit model, so it combines with the PyWake engineering
+# framework: swap the superposition model, add deflection / blockage, use the
+# iterative solvers and PyWake rotor averaging. The actuation Strouhal number
+# and phase offsets are set in the case yaml under wake > settings >
+# dynamic_helix; the simulation time is supplied automatically by OFF.
+wake:
+
+  model_strings:
+
+    ###
+    # Wind farm model (PropagateDownwind, PropagateUpDownIterative,
+    # All2AllIterative). All2AllIterative additionally allows a blockage model.
+    wind_farm_model: All2AllIterative
+
+    ###
+    # Dynamic phase-resolved helix deficit
+    deficit_model: HelixDynamicDeficit
+
+    ###
+    # Superposition of overlapping wakes. Any of LinearSum, SquaredSum, MaxSum
+    # works; WeightedSum / CumulativeWakeSum are NOT supported by this deficit.
+    superposition_model: LinearSum
+
+    ###
+    # Optional wake deflection (null keeps the helix geometry unchanged)
+    deflection_model:
+
+    ###
+    # The dynamic helix model carries no added-turbulence model
+    turbulence_model:
+
+    ###
+    # Rotor averaging: sample the deficit over the downstream rotor. Important
+    # for the dynamic model, whose field is non-axisymmetric and rotating.
+    rotor_avg_model: CGIRotorAvg(9)
+
+    ###
+    # Site object
+    site: UniformSite

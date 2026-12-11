@@ -88,7 +88,8 @@ class OFFInterface:
         
         # CRITICAL: If using PyWake turbine library, populate curves NOW
         # (BEFORE creating wind_farm, so Turbine objects can read the curves)
-        if (self.settings_sol.get("wake_model", "").startswith("PyWake") and 
+        # Also used by the dynamic helix wake model for its power estimate.
+        if (self.settings_sol.get("wake_model", "").startswith(("PyWake", "HelixDynamic")) and
             self.settings_wke.get('use_pywake_turbine_library', False)):
             
             # Get unique turbine types from the wind farm layout
@@ -196,11 +197,29 @@ class OFFInterface:
                                self.vis)
 
         # TODO init based on sim_info inputs & used ambient state model / turbine state model
+        # The initial turbine state vector is sized to the used turbine state model
+        # (e.g. 3 states for TurbineStatesFLORIDyn, 4 for TurbineStatesHelix); extra
+        # states beyond axial induction and yaw start at 0
+        n_turbine_states = self.wind_farm.turbines[0].turbine_states.n_states
+        init_turbine_state = np.zeros(n_turbine_states)
+        init_turbine_state[0] = axind
+        init_turbine_state[1] = yaw
         self.off_sim.init_sim(
             np.array([self.settings_cor["ambient"]["wind_speeds"][0],
                       self.settings_cor["ambient"]["wind_directions"][0],
                       self.settings_cor["ambient"]["turbulence_intensities"][0]]),
-            np.array([axind, yaw, 0]))
+            init_turbine_state)
+
+        # Helix actuation phase offsets (wake > settings > dynamic_helix > phi0):
+        # a scalar applies to every turbine, a list gives one value per turbine.
+        # These are static properties of each turbine's actuation, so they are
+        # written into the whole state chain rather than only the newest entry.
+        phi0 = (self.settings_wke.get('dynamic_helix', {}) or {}).get('phi0', 0.0)
+        phi0 = np.atleast_1d(np.asarray(phi0, dtype=float))
+        for i_t, tur in enumerate(self.wind_farm.turbines):
+            if hasattr(tur.turbine_states, 'set_all_helix_phase'):
+                tur.turbine_states.set_all_helix_phase(
+                    float(phi0[min(i_t, len(phi0) - 1)]))
 
         self.ready_to_run = True
 
@@ -237,7 +256,7 @@ class OFFInterface:
         # shutil.copyfile(self.off_sim.settings_sim['path_to_yaml'],
         #                 self.off_sim.sim_dir + '/' + self.off_sim.settings_sim['path_to_yaml'].rsplit('/', 1)[-1])
         shutil.copyfile(self.off_sim.settings_sim['path_to_yaml'],
-                        Path(self.off_sim.sim_dir) / self.off_sim.settings_sim['path_to_yaml'].name)
+                        Path(self.off_sim.sim_dir) / Path(self.off_sim.settings_sim['path_to_yaml']).name)
 
     def store_applied_control(self, path_to_csv=""):
         """
@@ -355,6 +374,9 @@ class OFFInterface:
 
         settings_wke = sim_info["wake"]["settings"]
         settings_wke['turbine_library'] = sim_info["turbine"]  # Pass turbine definitions to wake model
+        # Ambient shear exponent for wake models that sample a sheared background
+        # (e.g. the dynamic helix model). flow_field is optional, see settings_cor
+        settings_wke['ambient_wind_shear'] = (sim_info["ambient"].get("flow_field") or {}).get('wind_shear', 0.0)
 
         settings_cor = {'ambient': sim_info["ambient"].get('flow_field', False),
                         'turbine': sim_info["turbine"].get('feed', False),
@@ -484,7 +506,16 @@ class OFFInterface:
         #       - Turbine data              -> Turbine type specific data
         turbines = []
 
-        # TODO The current turbine creation does not select a specific OP class/ turbine state class / ambient class
+        # Select the turbine state model: helix simulations need the helix amplitude as
+        # an additional turbine state, regular simulations use the FLORIDyn states
+        helix_enabled = sim_info["wake"]["settings"].get("helix", {}).get("enabled", False)
+        if helix_enabled:
+            turbine_states_class = tur.TurbineStatesHelix
+            logging.info('Helix enabled: turbines created with TurbineStatesHelix')
+        else:
+            turbine_states_class = tur.TurbineStatesFLORIDyn
+
+        # TODO The current turbine creation does not select a specific OP class/ ambient class
         for idx in range(len(sim_info["wind_farm"]["farm"]["turbine_type"])):
             t = sim_info["wind_farm"]["farm"]["turbine_type"][idx]
 
@@ -499,7 +530,7 @@ class OFFInterface:
                                          np.array(
                                              [sim_info["ambient"]["flow_field"]["wind_directions"][0],  # orientation
                                               sim_info["turbine"][t]["shaft_tilt"]]),  # tilt
-                                         tur.TurbineStatesFLORIDyn(sim_info["solver"]["settings"]["n_op"]),
+                                         turbine_states_class(sim_info["solver"]["settings"]["n_op"]),
                                          # Turb. states
                                          ops.FLORIDynOPs4(sim_info["solver"]["settings"]["n_op"]),  # OP model
                                          amb.FLORIDynAmbient(sim_info["solver"]["settings"]["n_op"]),  # Ambient model

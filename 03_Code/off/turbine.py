@@ -226,6 +226,48 @@ class TurbineStates(States, ABC):
         """
         pass
 
+    def get_current_helix_amp(self) -> float:
+        """
+        Returns the current helix (individual pitch control) amplitude of the turbine.
+        Turbine state models without a helix state return 0.0 (helix inactive).
+
+        Returns
+        -------
+        float:
+            Helix amplitude (deg)
+        """
+        return 0.0
+
+    def get_helix_amp(self, index: int) -> float:
+        """
+        Returns the helix amplitude at a requested index of the turbine state chain.
+        Turbine state models without a helix state return 0.0 (helix inactive).
+
+        Parameters
+        ----------
+        index : int
+            Turbine state list index at which the helix amplitude is requested
+
+        Returns
+        -------
+        float:
+            Helix amplitude (deg)
+        """
+        return 0.0
+
+    def set_helix_amp(self, helix_amp: float):
+        """
+        Stores the helix amplitude of the turbine in the states.
+        Turbine state models without a helix state ignore the request.
+
+        Parameters
+        ----------
+        helix_amp : float
+            Helix amplitude (deg)
+        """
+        lg.warning('Helix amplitude requested, but %s has no helix state - request ignored. '
+                   'Use TurbineStatesHelix instead.' % type(self).__name__)
+
 
 class Turbine(ABC):
     # Attributes
@@ -705,6 +747,182 @@ class TurbineStatesFLORIDyn(TurbineStates):
         interpolated_value = self.states[index1, :]*w1 + self.states[index2, :]*w2
         # Debug logging removed
         # Reshape to (1, n_states) for single timestep
+        t_s.set_all_states(interpolated_value.reshape(1, -1))
+        return t_s
+
+
+class TurbineStatesHelix(TurbineStatesFLORIDyn):
+
+    def __init__(self, number_of_time_steps: int):
+        """
+        TurbineStatesHelix extends TurbineStatesFLORIDyn with the helix (individual pitch
+        control) amplitude as a fourth state and the helix actuation phase offset as a
+        fifth. Like the yaw angle, both are stored per time step and travel downstream
+        with the observation points, so the wake felt by a downstream turbine is driven
+        by the amplitude and phase at the time the wake was shed.
+
+        The phase offset is what a phase-synchronizing controller sets: it shifts this
+        turbine's helix relative to the wake arriving from upstream. It is normally
+        constant per turbine, in which case it simply travels along unchanged.
+
+        States: [axial induction (-), yaw (deg), added turbulence intensity (%),
+                 helix amplitude (deg), helix phase offset (rad)]
+
+        Parameters
+        ----------
+        number_of_time_steps : int
+            number of time steps the states should go back / chain length
+        """
+        TurbineStates.__init__(self, number_of_time_steps, 5,
+                               ['axial induction (-), yaw (deg), added turbulence intensity (%), '
+                                'helix amplitude (deg), helix phase offset (rad)'])
+
+    def get_current_helix_amp(self) -> float:
+        """
+        Returns the current helix amplitude of the turbine
+
+        Returns
+        -------
+        float:
+            Helix amplitude (deg)
+        """
+        return self.get_helix_amp(0)
+
+    def get_helix_amp(self, index: int) -> float:
+        """
+        Returns the helix amplitude at a requested index of the turbine state chain
+
+        Parameters
+        ----------
+        index : int
+            Turbine state list index at which the helix amplitude is requested
+
+        Returns
+        -------
+        float:
+            Helix amplitude (deg)
+        """
+        if self.n_time_steps > 1:
+            return self.states[index, 3]
+        else:
+            return self.states[0, 3]
+
+    def set_helix_amp(self, helix_amp: float):
+        """
+        Stores the helix amplitude of the turbine in the states.
+
+        Parameters
+        ----------
+        helix_amp : float
+            Helix amplitude (deg)
+        """
+        if self.n_time_steps > 1:
+            self.states[0, 3] = helix_amp
+        else:
+            self.states[0, 3] = helix_amp
+
+    def get_all_helix_amp(self) -> np.ndarray:
+        """
+        Returns the helix amplitude for all turbine states.
+
+        Returns
+        -------
+        np.ndarray:
+            n x 1 vector with all helix amplitudes (deg)
+        """
+        return self.states[:, 3]
+
+    def get_current_helix_phase(self) -> float:
+        """
+        Returns the current helix phase offset of the turbine
+
+        Returns
+        -------
+        float:
+            Helix phase offset (rad)
+        """
+        return self.get_helix_phase(0)
+
+    def get_helix_phase(self, index: int) -> float:
+        """
+        Returns the helix phase offset at a requested index of the turbine state chain
+
+        Parameters
+        ----------
+        index : int
+            Turbine state list index at which the phase offset is requested
+
+        Returns
+        -------
+        float:
+            Helix phase offset (rad)
+        """
+        if self.n_time_steps > 1:
+            return self.states[index, 4]
+        else:
+            return self.states[0, 4]
+
+    def set_helix_phase(self, helix_phase: float):
+        """
+        Stores the helix phase offset of the turbine in the newest state entry.
+
+        Parameters
+        ----------
+        helix_phase : float
+            Helix phase offset (rad)
+        """
+        self.states[0, 4] = helix_phase
+
+    def set_all_helix_phase(self, helix_phase: float):
+        """
+        Writes the helix phase offset into the ENTIRE state chain.
+
+        The phase offset is a static property of a turbine's actuation, so the wake
+        already travelling downstream carries the same value; writing only the newest
+        entry would make the model see a phase ramp while the chain fills up.
+
+        Parameters
+        ----------
+        helix_phase : float
+            Helix phase offset (rad)
+        """
+        self.states[:, 4] = helix_phase
+
+    def get_all_helix_phase(self) -> np.ndarray:
+        """
+        Returns the helix phase offset for all turbine states.
+
+        Returns
+        -------
+        np.ndarray:
+            n x 1 vector with all helix phase offsets (rad)
+        """
+        return self.states[:, 4]
+
+    def create_interpolated_state(self, index1: int, index2: int, w1, w2):
+        """
+        Creates a TurbineStatesHelix object with only one state entry, based on two
+        weighted states. The returned object still has access to functions such as
+        get_current_yaw() and get_current_helix_amp()
+
+        Parameters
+        ----------
+        index1 : int
+            Index of the first state
+        index2 : int
+            Index of the second state
+        w1 : float
+            Weight for first index (has to be w1 = 1 - w2, and [0,1])
+        w2 : float
+            Weight for second index (has to be w2 = 1 - w1, and [0,1])
+
+        Returns
+        -------
+        TurbineStatesHelix
+            turbine state object with single entry
+        """
+        t_s = TurbineStatesHelix(1)
+        interpolated_value = self.states[index1, :] * w1 + self.states[index2, :] * w2
         t_s.set_all_states(interpolated_value.reshape(1, -1))
         return t_s
 

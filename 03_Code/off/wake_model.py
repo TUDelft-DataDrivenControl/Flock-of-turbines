@@ -651,6 +651,7 @@ class PyWakeModel(WakeModel):
                     settings['superposition_model'] = model_strings.get('superposition_model', settings.get('superposition_model'))
                     settings['rotor_avg_model'] = model_strings.get('rotor_avg_model', settings.get('rotor_avg_model'))
                     settings['site_model'] = model_strings.get('site', settings.get('site_model'))
+                    settings['blockage_model'] = model_strings.get('blockage_model', settings.get('blockage_model'))
                     
                     lg.info(f'Loaded PyWake models from YAML: deficit={settings["deficit_model"]}, '
                            f'deflection={settings.get("deflection_model")}, '
@@ -666,7 +667,7 @@ class PyWakeModel(WakeModel):
                 lg.warning('Falling back to settings from main configuration')
         
         lg.info(f'PyWake model initialized with deficit model: {settings.get("deficit_model", "default")}')
-        
+
         # Store settings
         self.site_ti = settings.get('site_ti', 0.06)
         self.site_shear = settings.get('site_shear', 0.0)
@@ -677,6 +678,32 @@ class PyWakeModel(WakeModel):
         self.deflection_model_name = settings.get('deflection_model', 'JimenezWakeDeflection')
         self.superposition_model_name = settings.get('superposition_model', 'SquaredSum')
         self.rotor_avg_model_name = settings.get('rotor_avg_model', 'RotorCenter')
+        self.blockage_model_name = settings.get('blockage_model', None)
+
+        # Helix (active wake mixing) settings
+        #   When enabled, the wind turbine is built with helix-dependent power/Ct curves and
+        #   the helix amplitudes from the turbine states are passed to the wake simulation.
+        #   The used deficit/turbulence models should be helix-aware (e.g.
+        #   DoubleGaussianHelixDeficit + HelixTurbulenceModel from off.pywake_helix).
+        helix_settings = settings.get('helix', {}) or {}
+        self.helix_enabled = helix_settings.get('enabled', 'Helix' in self.deficit_model_name)
+        if self.helix_enabled:
+            lg.info('Helix active wake mixing enabled for PyWake '
+                    f'(deficit model: {self.deficit_model_name})')
+
+        # Dynamic (phase-resolved) helix deficit (HelixDynamicDeficit): needs
+        # the actuation Strouhal number / phase offsets and the simulation time.
+        self.dynamic_helix_enabled = 'HelixDynamic' in self.deficit_model_name
+        dh_settings = settings.get('dynamic_helix', {}) or {}
+        self.dynamic_helix_St = dh_settings.get('St', 0.28)
+        self.dynamic_helix_phi0 = dh_settings.get('phi0', 0.0)
+        self.dynamic_helix_master = dh_settings.get('master_json')
+        self.sim_time = 0.0
+        self._deficit_instance = None
+        if self.dynamic_helix_enabled:
+            # the dynamic deficit is helix-driven, so enable the helix plumbing
+            self.helix_enabled = True
+            lg.info(f'Dynamic (phase-resolved) helix PyWake deficit enabled (St={self.dynamic_helix_St})')
         
         # Ensure turbine_library exists in self.settings (the original, not the copy)
         # This is critical because OFF Turbine objects read from self.settings['turbine_library']
@@ -699,9 +726,11 @@ class PyWakeModel(WakeModel):
         self.superposition_model = self._get_superposition_model_class(self.superposition_model_name)
         # Initialize rotor averaging model
         self.rotor_avg_model = self._get_rotor_avg_model(self.rotor_avg_model_name)
+        # Initialize blockage model if specified (used by iterative wind farm models)
+        self.blockage_model = self._get_blockage_model(self.blockage_model_name)
         # Create site using the specified site model
         site_class = self._get_site_class(self.site_model_name)
-        self.site = site_class(ti=self.site_ti, shear=self.site_shear)
+        self.site = site_class(ti=self.site_ti, shear=self._build_shear())
         
         # Initialize wind turbine model (will be updated with actual turbine data)
         self.wind_turbines = None
@@ -716,12 +745,15 @@ class PyWakeModel(WakeModel):
     def _import_pywake_component(self, component_type: str, model_name: str, return_instance: bool = True):
         """Dynamically import PyWake component by searching common module patterns"""
         # Module search patterns for each component type
+        #   off.pywake_helix provides the helix-aware models (deficit, turbulence,
+        #   wind farm) of the Helix active wake mixing strategy
         search_patterns = {
-            'deficit': ['py_wake.deficit_models', 'py_wake.literature.gaussian_models'],
+            'deficit': ['off.pywake_helix', 'py_wake.deficit_models', 'py_wake.literature.gaussian_models'],
             'deflection': ['py_wake.deflection_models'],
-            'turbulence': ['py_wake.turbulence_models'],
+            'turbulence': ['off.pywake_helix', 'py_wake.turbulence_models'],
             'superposition': ['py_wake.superposition_models'],
-            'wind_farm': ['py_wake.wind_farm_models'],
+            'wind_farm': ['off.pywake_helix', 'py_wake.wind_farm_models'],
+            'blockage': ['py_wake.deficit_models'],
             'site': ['py_wake.site._site', 'py_wake.site']
         }
         
@@ -803,12 +835,36 @@ class PyWakeModel(WakeModel):
         """Get PyWake site class"""
         return self._import_pywake_component('site', model_name, return_instance=False)
 
+    def _build_shear(self):
+        """Build the PyWake shear object from the configured shear exponent.
+
+        PyWake sites expect a Shear object (or None), not a bare float - passing
+        a nonzero float crashes local_wind. A nonzero exponent is therefore
+        wrapped in a power-law PowerShear referenced to the turbine hub height;
+        0 (or a ready-made Shear object) is passed through unchanged."""
+        shear = self.site_shear
+        if not shear:
+            return None
+        # a ready-made Shear object (has __call__) is passed through
+        if callable(shear):
+            return shear
+        from py_wake.site.shear import PowerShear
+        h_ref = 100.0
+        for t_data in self.turbine_library.values():
+            if isinstance(t_data, dict) and 'hub_height' in t_data:
+                h_ref = float(t_data['hub_height'])
+                break
+        lg.info(f'PyWake power-law shear enabled (alpha={float(shear)}, h_ref={h_ref} m)')
+        return PowerShear(h_ref=h_ref, alpha=float(shear))
+
     def _get_deficit_model_class(self, model_name: str):
         """Get PyWake deficit model class"""
         return self._import_pywake_component('deficit', model_name, return_instance=False)
 
     def _get_deflection_model_class(self, model_name: str):
-        """Get PyWake deflection model instance (optional, returns None if not found)"""
+        """Get PyWake deflection model instance (optional; None if unset/not found)"""
+        if not model_name or str(model_name).lower() in ('none', 'null'):
+            return None
         try:
             return self._import_pywake_component('deflection', model_name, return_instance=True)
         except ImportError as e:
@@ -816,11 +872,33 @@ class PyWakeModel(WakeModel):
             return None
 
     def _get_turbulence_model_class(self, model_name: str):
-        """Get PyWake turbulence model instance (optional, returns None if not found)"""
+        """Get PyWake turbulence model instance (optional; None if unset/not found)"""
+        if not model_name or str(model_name).lower() in ('none', 'null'):
+            return None
         try:
             return self._import_pywake_component('turbulence', model_name, return_instance=True)
         except ImportError as e:
             lg.warning(f"Turbulence model '{model_name}' not found: {e}. Continuing without turbulence.")
+            return None
+
+    def _get_blockage_model(self, model_name):
+        """Get PyWake blockage deficit model instance (optional, returns None if not configured/found).
+
+        The blockage model is instantiated with use_effective_ws=True, which is required by
+        the iterative wind farm models and matches the reference helix setup
+        (e.g. Rathmann(use_effective_ws=True))."""
+        if not model_name:
+            return None
+        try:
+            blockage_class = self._import_pywake_component('blockage', model_name, return_instance=False)
+            try:
+                return blockage_class(use_effective_ws=True)
+            except TypeError:
+                lg.warning(f"Blockage model '{model_name}' does not accept use_effective_ws, "
+                           "instantiating with defaults")
+                return blockage_class()
+        except ImportError as e:
+            lg.warning(f"Blockage model '{model_name}' not found: {e}. Continuing without blockage.")
             return None
 
     def _get_wind_farm_model_class(self, model_name: str):
@@ -888,55 +966,113 @@ class PyWakeModel(WakeModel):
         
         return turbine_obj
 
+    def _get_turbine_curves_from_library(self):
+        """Extract the baseline ws/power/ct curves of the (first) turbine type from the
+        turbine library. Curves are either defined in the YAML or pre-populated from the
+        PyWake turbine library by OFFInterface.
+
+        Returns
+        -------
+        tuple: (turbine_type, turbine_data, ws, power_curve_w, ct)
+            power_curve_w is the power curve in W
+        """
+        # Get turbine type from first turbine (assuming homogeneous farm)
+        # TODO: Support heterogeneous farms with different turbine types
+        turbine_type = list(self.turbine_library.keys())[0]
+        turbine_data = self.turbine_library[turbine_type]
+
+        D = self.wind_farm_layout[0, 3]
+        self.shaft_tilt = turbine_data.get('shaft_tilt', 5.0)  # Default to 5 degrees if not specified
+        ws = np.array(turbine_data['performance']['Ct_curve']['Ct_u_wind_speeds'])
+        ct = np.array(turbine_data['performance']['Ct_curve']['Ct_u_values'])
+        cp = np.array(turbine_data['performance']['Cp_curve']['Cp_u_values'])
+
+        # Calculate power curve from Cp
+        power_curve_w = 0.5 * 1.225 * (np.pi * (D / 2)**2) * ws**3 * cp  # Power in W
+
+        return turbine_type, turbine_data, ws, power_curve_w, ct
+
     def _create_wind_turbine_from_yaml(self):
         """Create PyWake wind turbine from YAML turbine library"""
         from py_wake.wind_turbines import WindTurbines
         from py_wake.wind_turbines.power_ct_functions import PowerCtTabular
 
-        # Get turbine type from first turbine (assuming homogeneous farm)
-        # TODO: Support heterogeneous farms with different turbine types
-        turbine_type = list(self.turbine_library.keys())[0]
-        turbine_data = self.turbine_library[turbine_type]
-        
-        # Extract parameters from YAML
+        turbine_type, turbine_data, ws, power_curve_w, ct = self._get_turbine_curves_from_library()
         D = self.wind_farm_layout[0, 3]
-        hub_height = turbine_data['hub_height']
-        self.shaft_tilt = turbine_data.get('shaft_tilt', 5.0)  # Default to 5 degrees if not specified
-        ws = np.array(turbine_data['performance']['Ct_curve']['Ct_u_wind_speeds'])
-        ct = np.array(turbine_data['performance']['Ct_curve']['Ct_u_values'])
-        cp = np.array(turbine_data['performance']['Cp_curve']['Cp_u_values'])
-        
-        # Calculate power curve from Cp
-        power_curve = 0.5 * 1.225 * (np.pi * (D/2)**2) * ws**3 * cp / 1e6  # Power in MW
-        
+
         self.wind_turbines = WindTurbines(
             names=[turbine_type],
             diameters=[D],
-            hub_heights=[hub_height],
-            powerCtFunctions=[PowerCtTabular(ws, power_curve, 'MW', ct)]
+            hub_heights=[turbine_data['hub_height']],
+            powerCtFunctions=[PowerCtTabular(ws, power_curve_w / 1e6, 'MW', ct)]
         )
         return self.wind_turbines
+
+    def _create_helix_wind_turbine(self):
+        """Create a PyWake wind turbine whose power/Ct curves depend on the helix amplitude.
+
+        The baseline curves come from the turbine library (YAML-defined or pre-populated
+        from the PyWake turbine library) and are scaled with the helix power/Ct penalty
+        fits of off.pywake_helix."""
+        from off.pywake_helix import make_helix_wind_turbine
+
+        turbine_type, turbine_data, ws, power_curve_w, ct = self._get_turbine_curves_from_library()
+        D = self.wind_farm_layout[0, 3]
+
+        self.wind_turbines = make_helix_wind_turbine(
+            name=turbine_type + '_helix',
+            diameter=D,
+            hub_height=turbine_data['hub_height'],
+            ws_curve=ws,
+            power_curve=power_curve_w,
+            ct_curve=ct,
+            power_unit='W')
+        return self.wind_turbines
+
+    def _instantiate_deficit_model(self):
+        """Instantiate the wake-deficit model. The dynamic (phase-resolved) helix
+        deficit needs its Strouhal number and calibration, so it is constructed
+        with those arguments; the phase offsets are passed per turbine as the
+        helix_phase input on every evaluation (see get_measurements). All other
+        deficit models take no constructor arguments here."""
+        if self.dynamic_helix_enabled:
+            return self.deficit_model_class(St=self.dynamic_helix_St,
+                                            master_json=self.dynamic_helix_master)
+        return self.deficit_model_class()
+
+    def set_time(self, t: float):
+        """Set the current simulation time (s). Forwarded to the dynamic helix
+        deficit model, whose instantaneous field depends on it."""
+        self.sim_time = float(t)
+        if self._deficit_instance is not None and hasattr(self._deficit_instance, 'set_time'):
+            self._deficit_instance.set_time(t)
 
     def set_wind_farm(self, wind_farm_layout: np.ndarray, turbine_states, ambient_states):
         """Update wind farm layout and turbine/ambient states"""
         self.wind_farm_layout = wind_farm_layout
         self.turbine_states = turbine_states
         self.ambient_states = ambient_states
-        
+
         # Create wind turbine model
         # Check if we should use PyWake's built-in library or YAML definitions
-        if self.use_pywake_turbine_library:
+        if self.helix_enabled:
+            # Helix simulations need a wind turbine with helix-amplitude-dependent
+            # power/Ct curves. The baseline curves come from the turbine library
+            # (pre-populated from the PyWake library if use_pywake_turbine_library is set).
+            lg.info('Creating helix wind turbine from turbine library curves')
+            self._create_helix_wind_turbine()
+        elif self.use_pywake_turbine_library:
             # Find a turbine type that has pywake_turbine_name defined
             # (currently assumes all turbines are the same type)
             pywake_turbine_name = None
             turbine_name = None
-            
+
             for t_name, t_data in self.turbine_library.items():
                 if 'pywake_turbine_name' in t_data:
                     pywake_turbine_name = t_data['pywake_turbine_name']
                     turbine_name = t_name
                     break
-            
+
             if pywake_turbine_name:
                 lg.info(f'Loading turbine from PyWake library: {turbine_name} -> {pywake_turbine_name}')
                 self.wind_turbines = self._load_turbine_from_pywake_library(pywake_turbine_name)
@@ -946,14 +1082,14 @@ class PyWakeModel(WakeModel):
         else:
             lg.info('Creating turbine from YAML definitions')
             self._create_wind_turbine_from_yaml()
-        
+
         # Initialize wake model
         # PyWake distinguishes between literature models (complete wind farm models)
         # and deficit models (components that need wrapping in a wind farm model)
         # Detect this by checking if the model is from the literature module
-        
+
         is_literature_model = 'literature' in self.deficit_model_class.__module__
-        
+
         if is_literature_model:
             # Literature model - complete wake model
             kwargs = {
@@ -967,15 +1103,31 @@ class PyWakeModel(WakeModel):
             self.wake_model = self.deficit_model_class(**kwargs)
         else:
             # Deficit model component - wrap in wind farm model
-            self.wake_model = self._get_wind_farm_model_class(self.wind_farm_model_name)(
-                site=self.site,
-                windTurbines=self.wind_turbines,
-                wake_deficitModel=self.deficit_model_class(),
-                superpositionModel=self.superposition_model,
-                rotorAvgModel=self.rotor_avg_model,
-                turbulenceModel=self.turbulence_model,
-                deflectionModel=self.deflection_model
-            )
+            self._deficit_instance = self._instantiate_deficit_model()
+            wfm_kwargs = {
+                'site': self.site,
+                'windTurbines': self.wind_turbines,
+                'wake_deficitModel': self._deficit_instance,
+                'superpositionModel': self.superposition_model,
+                'rotorAvgModel': self.rotor_avg_model,
+                'turbulenceModel': self.turbulence_model,
+                'deflectionModel': self.deflection_model
+            }
+            if self.blockage_model is not None:
+                wfm_kwargs['blockage_deficitModel'] = self.blockage_model
+
+            wind_farm_model_class = self._get_wind_farm_model_class(self.wind_farm_model_name)
+            try:
+                self.wake_model = wind_farm_model_class(**wfm_kwargs)
+            except TypeError:
+                if 'blockage_deficitModel' in wfm_kwargs:
+                    # e.g. PropagateDownwind does not support a blockage model
+                    lg.warning(f"Wind farm model '{self.wind_farm_model_name}' does not accept a "
+                               "blockage model - continuing without blockage")
+                    wfm_kwargs.pop('blockage_deficitModel')
+                    self.wake_model = wind_farm_model_class(**wfm_kwargs)
+                else:
+                    raise
 
     def get_measurements_i_t(self, i_t: int) -> tuple:
         """Get effective wind speed and measurements for turbine i_t"""
@@ -1013,7 +1165,10 @@ class PyWakeModel(WakeModel):
             ]],
             columns=['t_idx', 'u_abs_eff_PyWake', 'Ct_PyWake', 'AI_PyWake', 'TI_PyWake', 'Power_PyWake']
         )
-        
+
+        if self.helix_enabled:
+            measurements['helix_amp_PyWake'] = self.turbine_states[i_t].get_current_helix_amp()
+
         return WS_eff, measurements
 
     def vis_flow_field(self):
@@ -1059,15 +1214,45 @@ class PyWakeModel(WakeModel):
         # Get ambient conditions
         wind_speed = self.ambient_states[0].get_turbine_wind_speed_abs()
         wind_direction = self.ambient_states[0].get_turbine_wind_dir()
-        
+
         # Get yaw angles from turbine states
         n_t = len(self.turbine_states)
         yaw_angles = np.array([self.turbine_states[ii_t].get_current_yaw() for ii_t in range(n_t)])
-        
+
         # Reshape yaw and tilt for PyWake (n_turbines, n_wd, n_ws) = (n_t, 1, 1)
         yaw_in = yaw_angles.reshape(n_t, 1, 1)
         tilt_in = self.shaft_tilt * np.ones(n_t).reshape(n_t, 1, 1)
-        
+
+        sim_kwargs = {}
+        if self.helix_enabled:
+            # Helix amplitudes from the turbine states (0.0 for turbine state models
+            # without a helix state); forwarded by PyWake to the helix-aware models
+            # and the helix power/Ct function
+            helix_amps = np.array([self.turbine_states[ii_t].get_current_helix_amp()
+                                   for ii_t in range(n_t)])
+            sim_kwargs['helix_amp'] = helix_amps.reshape(n_t, 1, 1)
+
+        if self.dynamic_helix_enabled:
+            # Per-turbine actuation phase offset, likewise taken from the turbine
+            # states so that it is consistent with the temporary wind farm handed to
+            # this model (the TWF holds only the turbines influencing the current
+            # target). States that predate the phase fall back to the configured
+            # scalar/vector, indexed within the temporary farm.
+            phases = []
+            for ii_t in range(n_t):
+                st = self.turbine_states[ii_t]
+                if hasattr(st, 'get_current_helix_phase'):
+                    phases.append(st.get_current_helix_phase())
+                else:
+                    phi0 = np.atleast_1d(np.asarray(self.dynamic_helix_phi0, float))
+                    phases.append(phi0[min(ii_t, len(phi0) - 1)])
+            sim_kwargs['helix_phase'] = np.array(phases).reshape(n_t, 1, 1)
+
+        # Sync the current simulation time to the (rebuilt) dynamic helix deficit
+        # model, whose instantaneous field depends on it
+        if self._deficit_instance is not None and hasattr(self._deficit_instance, 'set_time'):
+            self._deficit_instance.set_time(self.sim_time)
+
         # Run wake model simulation
         return self.wake_model(
             x=self.wind_farm_layout[:, 0],
@@ -1075,7 +1260,8 @@ class PyWakeModel(WakeModel):
             wd=wind_direction,
             ws=wind_speed,
             yaw=yaw_in,
-            tilt=tilt_in
+            tilt=tilt_in,
+            **sim_kwargs
         )
 
     def _sample_flow_at_points(self, x, y, z):
@@ -1116,7 +1302,7 @@ class PyWakeModel(WakeModel):
         if self.wake_model is None:
             lg.warning("Wake model not initialized, returning zeros")
             return np.zeros((3, np.size(x)))
-        
+
         try:
             return self._sample_flow_at_points(x, y, z)
         except Exception:
@@ -1125,4 +1311,427 @@ class PyWakeModel(WakeModel):
             result = np.zeros((3, np.size(x)))
             result[0, :] = wind_speed
             return result
-        
+
+
+class HelixDynamicWake(WakeModel):
+    """
+    Dynamic (phase-resolved) Helix wake model interface (T. Dammann, TU Delft).
+
+    Uses off.helix_dynamic.HelixWakeModel: every upstream turbine sheds a
+    rotating helix wake whose instantaneous deficit field is evaluated at the
+    current simulation time, so downstream turbines see the periodic passage
+    of the helix spiral. The helix amplitude comes from the turbine states
+    (TurbineStatesHelix, deg); the actuation Strouhal number and per-turbine
+    phase offsets come from the wake settings:
+
+        wake:
+          settings:
+            dynamic_helix:
+              St: 0.28            # actuation Strouhal number f*D/U
+              phi0: 0.0           # rotor phase at t=0; scalar or list per turbine
+              master_json: null   # optional path to a calibration json
+                                  # (default: bundled helix_master_model.json)
+
+    Deficits of multiple wakes are superposed linearly and averaged over the
+    target rotor with the isocell discretization (settings['nRP']). Each wake
+    is shed at the effective rotor inflow of its turbine (computed in downwind
+    order) - the dynamic equivalent of the use_effective_ws=True convention of
+    the steady helix PyWake models, which prevents the deep-array
+    over-prediction of free-stream-scaled wakes.
+
+    Shear: the background follows a power law U_bg(z) = U_hub * (z/z_hub)^alpha
+    with alpha taken from the ambient settings (wind_shear) or overridden with
+    dynamic_helix.shear_alpha. The normalized deficit of the calibration
+    (uniform-inflow LES, deficit = 1 - u/U_inf) is applied as a fraction of the
+    local sheared background, u = U_bg(z) - U_bg_src(z) * deficit_norm, which
+    reduces exactly to the calibration in uniform inflow. In sheared inflow the
+    rotating helix lobe then removes more momentum at the top of its rotation
+    than at the bottom, so aligned rotors also see the St-frequency
+    oscillation.
+
+    Limitations: calibrated for beta in [1, 5] deg, St in [0.25, 0.30] and
+    k in [3, 10] D (smooth extrapolation outside); no yaw-deflection or
+    added-turbulence model; the phase uses the current wind speed for
+    nondimensionalization, i.e. it assumes slowly varying inflow; the spiral
+    itself is not deformed by shear (single calibrated convection speed U_c,
+    no differential advection over the rotor height).
+    """
+
+    def __init__(self, settings: dict, wind_farm_layout: np.ndarray, turbine_states, ambient_states):
+        """
+        Parameters
+        ----------
+        settings : dict
+            Wake settings including nRP, turbine_library and the dynamic_helix block
+        wind_farm_layout : np.ndarray
+            n_t x 4 array with [x,y,z,D] - world coordinates of rotor center & diameter
+        turbine_states : array of TurbineStates objects
+        ambient_states : array of AmbientStates objects
+        """
+        super(HelixDynamicWake, self).__init__(settings, wind_farm_layout, turbine_states, ambient_states)
+
+        import json as _json
+        from off.helix_dynamic import DEFAULT_MASTER_JSON
+
+        dh_settings = settings.get('dynamic_helix', {}) or {}
+        self.St = dh_settings.get('St', 0.28)
+        self.phi0 = dh_settings.get('phi0', 0.0)  # scalar or list per turbine
+
+        # power-law shear exponent of the background profile; defaults to the
+        # ambient wind_shear of the simulation, can be overridden per model
+        self.shear_alpha = float(dh_settings.get('shear_alpha',
+                                                 settings.get('ambient_wind_shear', 0.0)) or 0.0)
+
+        master_path = dh_settings.get('master_json') or DEFAULT_MASTER_JSON
+        if not os.path.isabs(master_path) and not os.path.isfile(master_path):
+            import off.off as off
+            master_path = os.path.join(off.OFF_PATH, master_path)
+        with open(master_path) as f:
+            self.master = _json.load(f)
+        lg.info(f'Dynamic helix wake model created (St={self.St}, '
+                f'shear alpha={self.shear_alpha}, calibration: {master_path})')
+
+        self.turbine_library = settings.get('turbine_library', {})
+        self.air_density = settings.get('air_density', 1.225)
+        self.sim_time = 0.0
+        self._model_cache = {}
+        self._inflow_factors = None
+
+    def set_time(self, t: float):
+        """Set the current simulation time (s); drives the helix phase."""
+        self.sim_time = float(t)
+        self._inflow_factors = None
+
+    def _u_bg(self, u_ref: float, z_ref: float, pz: np.ndarray) -> np.ndarray:
+        """Power-law sheared background wind speed at heights pz (m),
+        referenced to the speed u_ref at height z_ref (hub height)."""
+        pz = np.asarray(pz, dtype=float)
+        if self.shear_alpha == 0.0:
+            return np.full_like(pz, u_ref)
+        z = np.maximum(pz, 1e-3)
+        return u_ref * np.power(z / max(z_ref, 1e-3), self.shear_alpha)
+
+    def _phi0_of(self, i_t: int) -> float:
+        """Rotor phase offset of turbine i_t at t=0."""
+        if np.ndim(self.phi0) == 0:
+            return float(self.phi0)
+        phi0 = np.asarray(self.phi0, dtype=float).flatten()
+        return float(phi0[min(i_t, len(phi0) - 1)])
+
+    def _get_model(self, beta: float, phi0: float):
+        """HelixWakeModel instance for (beta, phi0), cached (St is fixed)."""
+        from off.helix_dynamic import HelixWakeModel
+        key = (round(float(beta), 4), round(float(phi0), 6))
+        if key not in self._model_cache:
+            # Since the baseline-anchored calibration (00_baseline case) the
+            # model reproduces the unactuated wake natively at beta=0 (the CVP
+            # strength vanishes and the spiral radius is negligible), so no
+            # special handling of non-actuating turbines is needed.
+            self._model_cache[key] = HelixWakeModel(beta=max(float(beta), 0.0),
+                                                    St=self.St, phi0=phi0,
+                                                    master_json=self.master)
+        return self._model_cache[key]
+
+    def _single_wake_deficit(self, j: int, px: np.ndarray, py: np.ndarray,
+                             pz: np.ndarray) -> np.ndarray:
+        """Absolute velocity deficit (m/s) of the wake of turbine j at world
+        coordinate points, shed at its (sheared) ambient background - i.e.
+        without the effective-inflow factor of _effective_inflow_factors()."""
+        u_j = self.ambient_states[j].get_turbine_wind_speed_abs()
+        if u_j <= 0:
+            return np.zeros_like(px)
+        d_j = self.wind_farm_layout[j, 3]
+
+        # wind-aligned frame of the shedding turbine (z up, right-handed)
+        uv = self.ambient_states[j].get_turbine_wind_speed()
+        streamwise = np.array([uv[0], uv[1], 0.0]) / u_j
+        crosswind = np.array([-streamwise[1], streamwise[0], 0.0])
+
+        dx = px - self.wind_farm_layout[j, 0]
+        dy = py - self.wind_farm_layout[j, 1]
+        dz = pz - self.wind_farm_layout[j, 2]
+
+        k_arr = (dx * streamwise[0] + dy * streamwise[1]) / d_j
+        y_arr = (dx * crosswind[0] + dy * crosswind[1]) / d_j
+        z_arr = dz / d_j
+
+        beta_j = self.turbine_states[j].get_current_helix_amp()
+        model = self._get_model(beta_j, self._phi0_of(j))
+
+        # nondimensional time of the shedding turbine
+        t_nd = self.sim_time * u_j / d_j
+
+        # the normalized deficit acts on the local sheared background of
+        # the shedding turbine (identical to u_j in uniform inflow)
+        u_bg_j = self._u_bg(u_j, self.wind_farm_layout[j, 2], pz)
+        return u_bg_j * model.field_points(y_arr, z_arr, k_arr, t=t_nd)
+
+    def _rotor_points(self, i: int):
+        """Isocell sample points of the rotor of turbine i in world coordinates."""
+        u_i = self.ambient_states[i].get_turbine_wind_speed_abs()
+        d_i = self.wind_farm_layout[i, 3]
+        uv = self.ambient_states[i].get_turbine_wind_speed()
+        streamwise = np.array([uv[0], uv[1], 0.0]) / max(u_i, 1e-12)
+        crosswind = np.array([-streamwise[1], streamwise[0], 0.0])
+        center = self.wind_farm_layout[i, 0:3]
+        px = center[0] + self.rp_s[:, 0] * d_i * crosswind[0]
+        py = center[1] + self.rp_s[:, 0] * d_i * crosswind[1]
+        pz = center[2] + self.rp_s[:, 1] * d_i
+        return px, py, pz
+
+    def _effective_inflow_factors(self) -> np.ndarray:
+        """Effective-inflow factor (u_eff_rotor / u_ambient) of every stored turbine.
+
+        A waked turbine sheds its wake at its effective rotor inflow, not at the
+        free stream - the dynamic equivalent of the use_effective_ws=True
+        convention of the steady helix PyWake models. The factors are computed
+        in downwind order (PropagateDownwind pattern), so upstream wakes weaken
+        the wakes shed further down a row.
+        """
+        if self._inflow_factors is not None:
+            return self._inflow_factors
+
+        n_t = len(self.turbine_states)
+        f = np.ones(n_t)
+        if n_t > 1:
+            # downwind ordering along the mean flow direction
+            uv_mean = np.mean([self.ambient_states[j].get_turbine_wind_speed()
+                               for j in range(n_t)], axis=0)
+            norm = np.hypot(uv_mean[0], uv_mean[1])
+            if norm > 1e-9:
+                e_flow = uv_mean / norm
+                dw_pos = (self.wind_farm_layout[:, 0] * e_flow[0] +
+                          self.wind_farm_layout[:, 1] * e_flow[1])
+                order = np.argsort(dw_pos)
+
+                for pos, i in enumerate(order):
+                    if pos == 0:
+                        continue  # most upstream turbine: f = 1
+                    u_amb_i = self.ambient_states[i].get_turbine_wind_speed_abs()
+                    if u_amb_i <= 0:
+                        continue
+                    px, py, pz = self._rotor_points(i)
+                    du = np.zeros_like(px)
+                    for j in order[:pos]:  # upstream turbines only
+                        du += f[j] * self._single_wake_deficit(j, px, py, pz)
+                    u_bg = self._u_bg(u_amb_i, self.wind_farm_layout[i, 2], pz)
+                    u_eff = max(float(np.sum((u_bg - du) * self.rp_w)), 0.0)
+                    f[i] = min(u_eff / u_amb_i, 1.0)
+
+        self._inflow_factors = f
+        return f
+
+    def wake_envelope(self, j: int, k) -> tuple:
+        """Instantaneous wake boundary of the helix wake shed by turbine j, at
+        downstream distance(s) k [D] from turbine j's rotor plane, at the
+        current simulation time (set_time). Boundary definition:
+        r0(k) + 2*sqrt(2 ln 2)*sigma(k) (see off.helix_dynamic.HelixWakeModel
+        .wake_boundary), centred on the instantaneous helix spiral position.
+        Intended for plotting (dashed wake-edge overlays on flow-field figures).
+
+        Parameters
+        ----------
+        j : int
+            Index of the shedding turbine
+        k : float or np.ndarray
+            Downstream distance(s) from turbine j's rotor plane [D]
+
+        Returns
+        -------
+        tuple of (R, yc, zc), all in meters, in the wind-aligned frame of
+        turbine j (yc, zc are offsets from turbine j's rotor centre along its
+        crosswind / vertical axes; add to the world rotor centre to plot)
+        """
+        beta_j = self.turbine_states[j].get_current_helix_amp()
+        model = self._get_model(beta_j, self._phi0_of(j))
+        d_j = self.wind_farm_layout[j, 3]
+        u_j = self.ambient_states[j].get_turbine_wind_speed_abs()
+        t_nd = self.sim_time * u_j / d_j if u_j > 0 else 0.0
+
+        k = np.asarray(k, dtype=float)
+        R = model.wake_boundary(k) * d_j
+        yc, zc = model.centerline(k, t=t_nd)
+        return R, yc * d_j, zc * d_j
+
+    def _incoming_phase(self, j: int, i: int) -> float:
+        """Phase of the helix wake of turbine j at the rotor plane of turbine i,
+        wrapped to (-pi, pi]. This is the phase a downstream controller would
+        synchronize its own helix actuation to (phase synchronization of the
+        helix, van Wingerden group)."""
+        u_j = self.ambient_states[j].get_turbine_wind_speed_abs()
+        if u_j <= 0:
+            return np.nan
+        d_j = self.wind_farm_layout[j, 3]
+        uv = self.ambient_states[j].get_turbine_wind_speed()
+        streamwise = np.array([uv[0], uv[1]]) / u_j
+
+        dx = self.wind_farm_layout[i, 0:2] - self.wind_farm_layout[j, 0:2]
+        k_ij = (dx[0] * streamwise[0] + dx[1] * streamwise[1]) / d_j
+        if k_ij <= 0:
+            return np.nan
+
+        beta_j = self.turbine_states[j].get_current_helix_amp()
+        model = self._get_model(beta_j, self._phi0_of(j))
+        ph = float(model.phase_at(k_ij, t=self.sim_time * u_j / d_j))
+        return (ph + np.pi) % (2.0 * np.pi) - np.pi
+
+    def _deficit_at_points(self, px: np.ndarray, py: np.ndarray, pz: np.ndarray,
+                           exclude: int = None) -> np.ndarray:
+        """Superposed absolute velocity deficit (m/s) at world coordinate points.
+
+        Every stored turbine sheds a helix wake along its own wind direction;
+        deficits are summed linearly, each scaled with the sheared background
+        and the effective inflow of the shedding turbine.
+
+        Parameters
+        ----------
+        px, py, pz : np.ndarray
+            flat arrays of world coordinates (m)
+        exclude : int, optional
+            index of a turbine whose own wake is skipped (the target turbine)
+        """
+        px = np.asarray(px, dtype=float).flatten()
+        py = np.asarray(py, dtype=float).flatten()
+        pz = np.asarray(pz, dtype=float).flatten()
+        du = np.zeros_like(px)
+
+        f = self._effective_inflow_factors()
+        for j in range(len(self.turbine_states)):
+            if exclude is not None and j == exclude:
+                continue
+            du += f[j] * self._single_wake_deficit(j, px, py, pz)
+
+        return du
+
+    def set_wind_farm(self, wind_farm_layout: np.ndarray, turbine_states, ambient_states):
+        """
+        Changes the states of the stored wind farm
+
+        Parameters
+        ----------
+        wind_farm_layout: np.ndarray
+            n_t x 4 array with [x,y,z,D] - world coordinates of the rotor center & diameter
+        turbine_states: List of TurbineStates objects (helix amplitude via get_current_helix_amp)
+        ambient_states: List of AmbientStates objects
+        """
+        self.wind_farm_layout = wind_farm_layout
+        self.turbine_states = turbine_states
+        self.ambient_states = ambient_states
+        self._inflow_factors = None
+
+    def get_measurements_i_t(self, i_t: int) -> tuple:
+        """
+        Returns the measurements of the wake model including the effective wind speed at turbine i_t
+
+        Parameters
+        ----------
+        i_t : int
+            Index of the turbine of interest
+
+        Returns
+        -------
+        tuple:
+            float: u_eff at turbine i_t
+            pandas.dataframe: other measurements (power estimate, applied helix state, ...)
+        """
+        u_amb = self.ambient_states[i_t].get_turbine_wind_speed_abs()
+        d_t = self.wind_farm_layout[i_t, 3]
+
+        # rotor-averaged effective wind speed on the sheared background
+        # (isocell sample points across the rotor of the target turbine).
+        # While superposing, track the strongest incoming helix wake: its phase
+        # at the rotor plane is the incoming helix phase (sync reference).
+        px, py, pz = self._rotor_points(i_t)
+        u_bg = self._u_bg(u_amb, self.wind_farm_layout[i_t, 2], pz)
+
+        f = self._effective_inflow_factors()
+        du = np.zeros_like(px)
+        phase_in = np.nan
+        du_helix_max = 1e-3  # ignore negligible helix wakes (< 1 mm/s rotor avg)
+        for j in range(len(self.turbine_states)):
+            if j == i_t:
+                continue
+            du_j = f[j] * self._single_wake_deficit(j, px, py, pz)
+            du += du_j
+            if self.turbine_states[j].get_current_helix_amp() > 1e-3:
+                du_j_avg = float(np.sum(du_j * self.rp_w))
+                if du_j_avg > du_helix_max:
+                    du_helix_max = du_j_avg
+                    phase_in = self._incoming_phase(j, i_t)
+
+        u_eff = max(float(np.sum((u_bg - du) * self.rp_w)), 0.0)
+
+        # applied helix state of the turbine itself
+        beta_t = self.turbine_states[i_t].get_current_helix_amp()
+        model_t = self._get_model(beta_t, self._phi0_of(i_t))
+        phase_t = float(model_t.phase_at(0.0, t=self.sim_time * u_amb / d_t))
+
+        # power estimate incl. the helix actuation penalty (rotor curves from the
+        # turbine library, helix loss fit shared with the steady PyWake coupling)
+        power = np.nan
+        try:
+            from off.pywake_helix import helix_power_loss
+            turbine_data = list(self.turbine_library.values())[0]
+            cp_ws = np.array(turbine_data['performance']['Cp_curve']['Cp_u_wind_speeds'])
+            cp_vals = np.array(turbine_data['performance']['Cp_curve']['Cp_u_values'])
+            cp = np.interp(u_eff, cp_ws, cp_vals)
+            power = 0.5 * self.air_density * np.pi * (d_t / 2)**2 * u_eff**3 * cp \
+                * helix_power_loss(beta_t)
+        except Exception:
+            lg.debug('No turbine library curves available for the helix power estimate')
+
+        measurements = pd.DataFrame(
+            [[
+                i_t,
+                u_eff,
+                float(model_t.ct),
+                power,
+                beta_t,
+                phase_t,
+                phase_in
+            ]],
+            columns=['t_idx', 'u_abs_eff_HelixDyn', 'Ct_HelixDyn', 'Power_HelixDyn',
+                     'helix_amp_HelixDyn', 'helix_phase_HelixDyn', 'helix_phase_in_HelixDyn']
+        )
+
+        return u_eff, measurements
+
+    def get_point_vel(self, x, y, z) -> np.ndarray:
+        """Effective velocity at points in the flow field, [3 x n] with |u| in the first row"""
+        x_arr = np.atleast_1d(np.asarray(x, dtype=float)).flatten()
+        y_arr = np.atleast_1d(np.asarray(y, dtype=float)).flatten()
+        z_arr = np.atleast_1d(np.asarray(z, dtype=float)).flatten()
+        if z_arr.size == 1:
+            z_arr = np.full_like(x_arr, z_arr[0])
+
+        u_amb = self.ambient_states[0].get_turbine_wind_speed_abs()
+        du = self._deficit_at_points(x_arr, y_arr, z_arr)
+        u_bg = self._u_bg(u_amb, float(self.wind_farm_layout[0, 2]), z_arr)
+        result = np.zeros((3, x_arr.size))
+        result[0, :] = np.maximum(u_bg - du, 0.0)
+        return result
+
+    def vis_tile(self, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """Get datapoints to visualize the (instantaneous) helix wake field"""
+        return self.get_point_vel(x, y, z)
+
+    def vis_flow_field(self):
+        """Contour plot of the instantaneous hub-height flow field"""
+        layout = self.wind_farm_layout
+        d_max = np.max(layout[:, 3])
+        x_rng = np.linspace(layout[:, 0].min() - 2 * d_max, layout[:, 0].max() + 8 * d_max, 200)
+        y_rng = np.linspace(layout[:, 1].min() - 3 * d_max, layout[:, 1].max() + 3 * d_max, 100)
+        X, Y = np.meshgrid(x_rng, y_rng)
+        Z = np.full_like(X, np.mean(layout[:, 2]))
+
+        u = self.get_point_vel(X.flatten(), Y.flatten(), Z.flatten())[0, :].reshape(X.shape)
+
+        fig, ax = plt.subplots()
+        cf = ax.contourf(X, Y, u, 20)
+        ax.plot(layout[:, 0], layout[:, 1], 'k^')
+        ax.set_aspect('equal')
+        ax.set_xlabel('x (m)')
+        ax.set_ylabel('y (m)')
+        ax.set_title(f'Dynamic helix flow field at t = {self.sim_time:.1f} s')
+        fig.colorbar(cf, ax=ax, label='u (m/s)')
+        plt.show()

@@ -78,6 +78,8 @@ class OFF:
             self.controller = ctr.YawSteeringFilteredPrescribedMotionController(settings_ctr)
         elif settings_ctr["ctl"] == "prescribed yaw controller":
             self.controller = ctr.YawSteeringPrescribedMotionController(settings_ctr)
+        elif settings_ctr["ctl"] == "prescribed yaw and helix controller":
+            self.controller = ctr.PrescribedYawAndHelixController(settings_ctr)
         elif settings_ctr["ctl"] == "LUT yaw controller":
             self.controller = ctr.YawSteeringLUTController(settings_ctr)
         elif settings_ctr["ctl"] == "Dead-band LUT yaw controller":
@@ -234,6 +236,9 @@ class OFF:
                            self.settings_sim['time end'] + self.settings_sim['time step'],
                            self.settings_sim['time step']):
             lg.info('Starting time step: %s s.' % t)
+
+            # Pass the simulation time to the wake solver (time-dependent wake models)
+            self.wake_solver.set_time(t)
 
             # ///////////////////// PREDICT ///////////////////////
             # Get wind speeds at the rotor plane and to propagate the OPs

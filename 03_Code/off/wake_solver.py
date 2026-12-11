@@ -56,9 +56,22 @@ class WakeSolver(ABC):
         self._flag_plot_wakes = False
         self._flag_plot_tile  = False
         self._flag_plot_OP_mountain = False
-        
+        self.sim_time = 0.0
+
         lg.info('Wake solver settings:')
         lg.info(settings_sol)
+
+    def set_time(self, t: float):
+        """
+        Passes the current simulation time on to the wake solver (and wake model).
+        Needed by time-dependent wake models such as the dynamic helix model.
+
+        Parameters
+        ----------
+        t : float
+            Current simulation time (s)
+        """
+        self.sim_time = float(t)
 
     @abstractmethod
     def get_measurements(self, i_t: int, wind_farm: wfm.WindFarm) -> tuple:
@@ -576,11 +589,28 @@ class TWFSolver(WakeSolver):
             self.floris_wake = wm.Floris4Wake(settings_wke, np.array([]), np.array([]), np.array([]))
         elif settings_sol["wake_model"] == "PythonGaussianWake":
             self.floris_wake = wm.PythonGaussianWake(settings_wke, np.array([]), np.array([]), np.array([]))
+        elif settings_sol["wake_model"].startswith("HelixDynamic"):
+            self.floris_wake = wm.HelixDynamicWake(settings_wke, np.array([]), np.array([]), np.array([]))
+            lg.info('Dynamic helix wake model initialized')
         elif settings_sol["wake_model"].startswith("PyWake"):
             self.floris_wake = wm.PyWakeModel(settings_wke, np.array([]), np.array([]), np.array([]))
             lg.info(f'PyWake model initialized: {settings_wke.get("deficit_model", "default")}')
         else:
             raise ImportError(f'Wake model unknown: {settings_sol["wake_model"]}!')
+
+    def set_time(self, t: float):
+        """
+        Passes the current simulation time on to the wake model (needed by
+        time-dependent wake models such as the dynamic helix model).
+
+        Parameters
+        ----------
+        t : float
+            Current simulation time (s)
+        """
+        super(TWFSolver, self).set_time(t)
+        if hasattr(self.floris_wake, 'set_time'):
+            self.floris_wake.set_time(t)
 
     def get_measurements(self, i_t: int, wind_farm: wfm.WindFarm) -> tuple:
         """

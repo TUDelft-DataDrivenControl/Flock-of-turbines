@@ -1,0 +1,57 @@
+###
+# Configure the wake model for Helix active wake mixing simulations.
+# The helix-aware models live in off.pywake_helix (T. Dammann, TU Delft) and are
+# found automatically by the OFF PyWake interface.
+wake:
+
+  ###
+  # Select the models to use for the simulation.
+  model_strings:
+
+    ###
+    # Wind farm model. The reference helix setup uses All2AllIterative
+    # (with Rathmann blockage); PropagateDownwind is a faster alternative
+    # without blockage. The helix wrapper names (All2AllIterativeHelix,
+    # PropagateDownwindHelix) are also accepted.
+    wind_farm_model: All2AllIterative
+
+    ###
+    # Helix-aware deficit model (DoubleGaussianHelixDeficit is the reference
+    # helix model; SuperGaussianHelixDeficit is the earlier super-Gaussian fit)
+    deficit_model: DoubleGaussianHelixDeficit
+
+    ###
+    # Optional wake deflection model
+    deflection_model: JimenezWakeDeflection
+
+    ###
+    # Helix-aware added turbulence model. Required by DoubleGaussianHelixDeficit
+    # (uses the effective turbulence intensity).
+    turbulence_model: HelixTurbulenceModel
+
+    ###
+    # Superposition model of the reference helix setup
+    superposition_model: LinearSum
+
+    ###
+    # Rotor averaging model (the reference helix setup samples the rotor center)
+    rotor_avg_model: RotorCenter
+
+    ###
+    # Optional blockage deficit model, used by the iterative wind farm models.
+    # Instantiated with use_effective_ws=True. Ignored by PropagateDownwind.
+    blockage_model: Rathmann
+
+    ###
+    # Site object
+    site: UniformSite
+
+  ###
+  # The helix power/thrust penalty and wake recovery parameters are calibrated
+  # inside off.pywake_helix (LAR robust fits); the blocks below are kept for
+  # documentation of the non-helix parameter conventions.
+  wake_deflection_parameters:
+    jimenez:
+      ad: 0.0
+      bd: 0.0
+      kd: 0.05

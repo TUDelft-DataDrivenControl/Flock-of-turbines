@@ -445,6 +445,102 @@ class YawSteeringPrescribedMotionController(Controller):
         pass
 
 
+class PrescribedYawAndHelixController(Controller):
+    """
+    Applies prescribed yaw trajectories and helix (individual pitch control) amplitudes
+    to the turbines. The turbines need helix-capable turbine states (TurbineStatesHelix)
+    for the amplitude to be stored and passed on to the wake model.
+    """
+
+    def __init__(self, settings: dict):
+        super(PrescribedYawAndHelixController, self).__init__(settings)
+
+        # Read tables
+        if settings['input_method'] == "csv":
+            t_and_ori = np.genfromtxt(settings['path_to_orientation_csv'], delimiter=',')
+            self.lut = t_and_ori[:, 1:]
+            self.t = t_and_ori[:, 0]
+            t_and_amp = np.genfromtxt(settings['path_to_helix_amp_csv'], delimiter=',')
+            self.lut_amp = t_and_amp[:, 1:]
+            self.t_amp = t_and_amp[:, 0]
+        elif settings['input_method'] == "yaml":
+            self.lut = np.array(settings['orientation_deg'])
+            self.t = settings['orientation_t']
+            self.lut_amp = np.array(settings['helix_amp'])
+            self.t_amp = settings['helix_amp_t']
+        else:
+            raise Warning("Input method %s is undefined!" % settings['input_method'])
+
+        # TODO Check if complete
+        # - check for number of turbines and number of columns in self.lut / self.lut_amp
+
+        lg.info('Prescribed yaw and helix controller created.')
+
+    def __call__(self, turbine: tur, i_t: int, time_step: float) -> tur:
+        """
+        Reads the given turbine and sets its turbine states
+
+        Parameters
+        ----------
+        turbine: Turbine
+            Turbine object with turbine states, ambient states and observation points
+        i_t:
+            Index of the turbine (for look-up tables)
+        time_step:
+            current time step (for look-up tables or counters)
+
+        Returns
+        -------
+        Turbine object with updated turbine states
+        """
+        ori = np.interp(time_step, self.t, self.lut[:, i_t])
+        amp = np.interp(time_step, self.t_amp, self.lut_amp[:, i_t])
+        wind_dir = turbine.ambient_states.get_wind_dir_ind(0)
+
+        turbine.set_orientation_yaw(ori, wind_dir)
+        turbine.turbine_states.set_helix_amp(amp)
+
+    def get_applied_settings(self, turbine: tur, i_t: int, time_step: float):
+        """
+        Extracts the settings that this controller is setting. Does NOT write new settings.
+
+        Parameters
+        ----------
+        turbine
+        i_t
+        time_step
+
+        Returns
+        -------
+        pd.Dataframe
+        """
+
+        wind_dir = turbine.ambient_states.get_wind_dir_ind(0)
+
+        control_settings = pd.DataFrame(
+            [[
+                i_t,
+                turbine.calc_yaw(wind_dir),
+                turbine.orientation[0],
+                turbine.turbine_states.get_current_helix_amp(),
+                wind_dir,
+                time_step
+            ]],
+            columns=['t_idx', 'yaw', 'orientation', 'helix_amp', 'wind_dir', 'time']
+        )
+        return control_settings
+
+    def update(self, t: float):
+        """
+        Updates the controller state (if needed). Called once BEFORE the control settings are being set
+
+        Parameters
+        ----------
+        t : Simulation time
+        """
+        pass
+
+
 class YawSteeringFilteredPrescribedMotionController(Controller):
     """
     Applies prescribed yaw trajectories to the turbines, but filters and applies the hysteresis control
